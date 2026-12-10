@@ -1,0 +1,22 @@
+# Виртуальное окружение и кэш Python
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+
+# Результаты работы
+output_results/
+runs/
+.ocr_tmp/
+
+# Примеры фотографий (в репозиторий не кладём)
+images.png
+images.jpg
+road.jpg
+фото/
+*.jpg
+*.jpeg
+*.png
+
+# JSON-отчёты
+*.json

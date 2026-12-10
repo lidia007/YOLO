@@ -12,9 +12,36 @@
 
 import argparse
 import json
+import os
 import sys
+import time
 from datetime import datetime, timedelta
 from pathlib import Path
+
+# --- Автозапуск в venv ------------------------------------------------------
+# Если main.py открыли системным Python (например, двойным кликом), нужных
+# библиотек там может не быть. Тогда перезапускаемся интерпретатором из venv.
+_BASE = Path(__file__).resolve().parent
+_VENV_PYTHON = _BASE / "venv" / "Scripts" / "python.exe"
+
+if (
+    __name__ == "__main__"
+    and _VENV_PYTHON.exists()
+    and Path(sys.executable).resolve() != _VENV_PYTHON.resolve()
+    and os.environ.get("ROAD_DETECTOR_VENV") != "1"
+):
+    import subprocess
+
+    os.environ["ROAD_DETECTOR_VENV"] = "1"
+    sys.exit(
+        subprocess.call(
+            [
+                str(_VENV_PYTHON),
+                str(Path(__file__).resolve()),
+                *sys.argv[1:],
+            ]
+        )
+    )
 
 import cv2
 import numpy as np
@@ -26,6 +53,9 @@ from ocr_text import extract_overlay_text, extract_overlay_text_array
 BASE_DIR = Path(__file__).resolve().parent
 POTHOLE_WEIGHTS = BASE_DIR / "pothole_best.pt"
 CRACK_WEIGHTS = BASE_DIR / "best.pt"
+VIDEO_DIR = BASE_DIR / "video"
+# Что анализируем, если запустить main.py без аргументов
+DEFAULT_VIDEO = VIDEO_DIR / "video_road.mp4"
 
 # --- Настройки детекции -----------------------------------------------------
 IMG_SIZE = 1280            # крупнее 640: мелкие ямы и тонкие трещины видны лучше
@@ -42,6 +72,22 @@ CRACK_CLASSES = {"longitudinal crack", "transverse crack", "alligator crack"}
 
 # --- Настройки анализа видео ------------------------------------------------
 VIDEO_EXTENSIONS = {".mp4", ".avi", ".mov", ".mkv", ".wmv", ".m4v"}
+
+
+def _default_target():
+    """Видео по умолчанию: video_road.mp4, иначе самый свежий ролик из video\\."""
+    if DEFAULT_VIDEO.exists():
+        return DEFAULT_VIDEO
+    if VIDEO_DIR.is_dir():
+        candidates = [
+            path
+            for path in VIDEO_DIR.iterdir()
+            if path.is_file() and path.suffix.lower() in VIDEO_EXTENSIONS
+        ]
+        if candidates:
+            return max(candidates, key=lambda path: path.stat().st_mtime)
+    return None
+
 TRACK_IOU = 0.15          # рамки с таким пересечением — один и тот же дефект
 TRACK_CENTER = 0.75       # запасной критерий: смещение центров в размерах рамки
 MIN_FRAMES_SEEN = 2       # дефект должен встретиться хотя бы в 2 обработанных кадрах
@@ -50,6 +96,8 @@ SINGLE_FRAME_CONF = 0.30  # ...либо один раз, но очень уве�
 # от ложных срабатываний защищает подтверждение по нескольким кадрам.
 VIDEO_POTHOLE_CONF = 0.15
 VIDEO_CRACK_CONF = 0.20
+# Слишком крупная «яма» на видео — обычно это склон, кусты или тень
+MAX_POTHOLE_AREA = 0.05
 
 PROBLEM_DESCRIPTIONS = {
     "pothole": "Обнаружена выбоина (яма) на дорожном покрытии",
@@ -125,10 +173,11 @@ def iou(a, b) -> float:
     return inter / union if union else 0.0
 
 
-def detect(model, source, conf: float, allowed) -> list:
+def detect(model, source, conf: float, allowed, max_area=None) -> list:
     """Возвращает отфильтрованные детекции одной модели.
 
     ``source`` — путь к фото или готовый кадр (numpy-массив BGR).
+    ``max_area`` — максимальная доля кадра, которую может занимать рамка.
     """
     if model is None:
         return []
@@ -151,6 +200,11 @@ def detect(model, source, conf: float, allowed) -> list:
         if center_y < MIN_CENTER_Y * height:  # небо, кроны деревьев, капот сверху
             continue
         if (x2 - x1) < MIN_BOX_SIZE or (y2 - y1) < MIN_BOX_SIZE:
+            continue
+        if (
+            max_area is not None
+            and (x2 - x1) * (y2 - y1) > max_area * width * height
+        ):
             continue
 
         # Мелкий бокс, прилипший к боковому краю кадра, — обычно артефакт обочины.
@@ -434,6 +488,12 @@ def _stamp_text(value):
     return value.strftime("%d.%m.%Y %H:%M:%S") if value else None
 
 
+def _video_stamp(index, fps):
+    """Время внутри ролика: 1200-й кадр при 30 fps -> t00-40."""
+    seconds = int(index / fps) if fps else 0
+    return f"t{seconds // 60:02d}-{seconds % 60:02d}"
+
+
 def _new_track(detection, index, stamp):
     return {
         "class": detection["class"],
@@ -525,13 +585,7 @@ def _draw_stamp(frame, stamp):
 
 def _sample_overlay(cap, frame_count):
     """Читает надпись на нескольких опорных кадрах, пока не найдёт время."""
-    positions = sorted({
-        0,
-        frame_count // 4,
-        frame_count // 2,
-        (3 * frame_count) // 4,
-        max(0, frame_count - 2),
-    })
+    positions = sorted({0, frame_count // 2, max(0, frame_count - 2)})
     for index in positions:
         cap.set(cv2.CAP_PROP_POS_FRAMES, index)
         ok, frame = cap.read()
@@ -575,8 +629,16 @@ def analyze_video(
     pothole_conf = conf if conf is not None else VIDEO_POTHOLE_CONF
     crack_conf = conf if conf is not None else VIDEO_CRACK_CONF
 
+    expected = (total + stride - 1) // stride if total else 0
+    print(
+        f"[{video_path.name}] {width}x{height}, {duration:.0f} c, "
+        f"шаг {stride}, кадров к обработке: {expected}",
+        flush=True,
+    )
+
     overlay, base_index = (None, None)
     if ocr:
+        print("  читаю надпись на кадре...", flush=True)
         overlay, base_index = _sample_overlay(cap, total)
         cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
     overlay = overlay or {
@@ -596,6 +658,7 @@ def analyze_video(
     tracks = []
     processed = 0
     index = 0
+    started = time.monotonic()
     while True:
         ok, frame = cap.read()
         if not ok:
@@ -604,7 +667,13 @@ def analyze_video(
             index += 1
             continue
 
-        potholes = detect(pothole_model, frame, pothole_conf, POTHOLE_CLASSES)
+        potholes = detect(
+            pothole_model,
+            frame,
+            pothole_conf,
+            POTHOLE_CLASSES,
+            max_area=MAX_POTHOLE_AREA,
+        )
         cracks_found = (
             detect(crack_model, frame, crack_conf, CRACK_CLASSES)
             if cracks and crack_model is not None
@@ -623,6 +692,12 @@ def analyze_video(
             used.add(id(track))
 
         processed += 1
+        if processed % 10 == 0:
+            print(
+                f"  {processed}/{expected} кадров | дефектов: {len(tracks)} | "
+                f"{time.monotonic() - started:.0f} c",
+                flush=True,
+            )
         index += 1
 
     cap.release()
@@ -660,7 +735,7 @@ def analyze_video(
                 when = (
                     track["best_stamp"].strftime("%H-%M-%S")
                     if track["best_stamp"]
-                    else f"frame-{track['best_index']}"
+                    else _video_stamp(track["best_index"], fps)
                 )
                 name = f"defect_{number:03d}_{slug}_{when}.jpg"
                 save_image(frames_dir / name, annotated)
@@ -684,6 +759,9 @@ def analyze_video(
                 "last_time": _stamp_text(track["last_stamp"]),
                 "best_frame": track["best_index"],
                 "best_time": _stamp_text(track["best_stamp"]),
+                "video_time_sec": (
+                    round(track["best_index"] / fps, 1) if fps else None
+                ),
                 "bbox_pixels": [round(v, 1) for v in track["best_bbox"]],
                 "screenshot": track["screenshot"],
             }
@@ -769,8 +847,8 @@ def main() -> None:
         description="Поиск ям и трещин на фотографиях и видео с дорожным покрытием"
     )
     parser.add_argument(
-        "images", nargs="*", default=["images.png"],
-        help="файл, папка или несколько файлов: фото или видео (по умолчанию images.png)",
+        "images", nargs="*", default=None,
+        help="файл, папка или несколько файлов; без аргументов — video\\rutube-video.mp4",
     )
     parser.add_argument("--out", default="output_results", help="папка для результатов")
     parser.add_argument(
@@ -797,6 +875,15 @@ def main() -> None:
         "--no-frames", action="store_true", help="для видео: не сохранять скриншоты кадров"
     )
     args = parser.parse_args()
+
+    if not args.images:
+        target = _default_target()
+        if target is None:
+            print(f"Не найдено видео: положите ролик в папку {VIDEO_DIR}")
+            print("Или укажите путь: python main.py путь\\к\\видео.mp4")
+            return
+        args.images = [str(target)]
+        print(f"Файл по умолчанию: {target}")
 
     if args.imgsz:
         global IMG_SIZE

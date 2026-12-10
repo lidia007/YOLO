@@ -52,10 +52,26 @@ DIGIT_LOOKALIKES = str.maketrans(
 TRIPLET_RE = re.compile(
     r"(?<!\d)(\d{1,2})\s*([.:/\-])\s*(\d{1,2})\s*([.:/\-])\s*(\d{2,4})(?!\d)"
 )
+# Дата с годом впереди: "2022/09/15"
+YMD_RE = re.compile(
+    r"(?<!\d)((?:19|20)\d{2})\s*[./\-]\s*(\d{1,2})\s*[./\-]\s*(\d{1,2})(?!\d)"
+)
 # Пара координат: "55.755833N 37.617778E"
 COORD_PAIR_RE = re.compile(
     r"(?<!\d)(\d{1,3}[.,]\d{4,7})\s*°?\s*([NS])[^0-9]{0,12}?"
     r"(\d{1,3}[.,]\d{4,7})\s*°?\s*([EW])",
+    re.IGNORECASE,
+)
+# Координаты в градусах-минутах-секундах: N 62°03'47.6" E 151°51'30.1"
+DMS_SYMBOL_PAIR_RE = re.compile(
+    r"([NS])\s*(\d{1,3})\s*[°ºo]\s*(\d{1,2})\s*['’′]\s*(\d{1,2}(?:[.,]\d+)?)\s*[\"”″]?"
+    r"[^0-9]{0,12}([EW])\s*(\d{1,3})\s*[°ºo]\s*(\d{1,2})\s*['’′]\s*(\d{1,2}(?:[.,]\d+)?)",
+    re.IGNORECASE,
+)
+# То же без символов: "N 620347.6 E 1515130.1"
+DMS_GLUED_PAIR_RE = re.compile(
+    r"([NS])\s*(\d{1,3})\s*(\d{2})\s*(\d{2}(?:[.,]\d+)?)[^0-9]{0,12}"
+    r"([EW])\s*(\d{1,3})\s*(\d{2})\s*(\d{2}(?:[.,]\d+)?)",
     re.IGNORECASE,
 )
 # Число перед буквой стороны света без десятичной точки: "37617778E"
@@ -178,9 +194,44 @@ def _valid_date(dd: int, mm: int, yy: int) -> bool:
     return 1 <= dd <= 31 and 1 <= mm <= 12 and 2000 <= yy <= 2100
 
 
+def _dms_to_degrees(deg, minutes, seconds, hemisphere: str):
+    value = float(deg) + float(minutes) / 60.0 + float(str(seconds).replace(",", ".")) / 3600.0
+    if hemisphere.upper() in ("S", "W"):
+        value = -value
+    return value
+
+
+def _valid_dms(deg, minutes, seconds, limit: float) -> bool:
+    try:
+        d, m, s = int(deg), int(minutes), float(str(seconds).replace(",", "."))
+    except (TypeError, ValueError):
+        return False
+    return 0 <= d <= limit and 0 <= m < 60 and 0 <= s < 60
+
+
 def _extract_coords(text: str) -> tuple:
-    """Вытаскивает пары координат и убирает их из строки."""
+    """Вытаскивает пары координат (десятичные или градусы-минуты-секунды)."""
     found = []
+
+    # 1. Градусы-минуты-секунды: N 62°03'47.6" E 151°51'30.1"
+    for regex in (DMS_SYMBOL_PAIR_RE, DMS_GLUED_PAIR_RE):
+        for match in regex.finditer(text):
+            if not (
+                _valid_dms(match.group(2), match.group(3), match.group(4), 90)
+                and _valid_dms(match.group(6), match.group(7), match.group(8), 180)
+            ):
+                continue
+            lat = _dms_to_degrees(
+                match.group(2), match.group(3), match.group(4), match.group(1)
+            )
+            lon = _dms_to_degrees(
+                match.group(6), match.group(7), match.group(8), match.group(5)
+            )
+            found.append((round(lat, 6), round(lon, 6)))
+        if found:
+            return found, regex.sub(" ", text)
+
+    # 2. Десятичные градусы: 55.755833N 37.617778E
     for match in COORD_PAIR_RE.finditer(text):
         lat = float(match.group(1).replace(",", "."))
         lon = float(match.group(3).replace(",", "."))
@@ -191,6 +242,16 @@ def _extract_coords(text: str) -> tuple:
         if -90 <= lat <= 90 and -180 <= lon <= 180:
             found.append((round(lat, 6), round(lon, 6)))
     return found, COORD_PAIR_RE.sub(" ", text)
+
+
+def _extract_ymd(text: str) -> tuple:
+    """Дата с годом впереди: 2022/09/15 -> 15.09.2022."""
+    found = []
+    for match in YMD_RE.finditer(text):
+        year, month, day = int(match.group(1)), int(match.group(2)), int(match.group(3))
+        if _valid_date(day, month, year):
+            found.append(f"{day:02d}.{month:02d}.{year}")
+    return found, YMD_RE.sub(" ", text)
 
 
 def _classify_triplets(text: str) -> tuple:
@@ -285,7 +346,9 @@ def _parse_lines(lines: list) -> dict:
             coord_votes[(lat, lon)] += 1
             coord_conf[(lat, lon)] = max(coord_conf.get((lat, lon), 0.0), conf)
 
+        ymd_dates, rest = _extract_ymd(rest)
         times, dates, rest = _classify_triplets(rest)
+        dates = ymd_dates + dates
         if not times and not dates:
             times = _extract_colon_times(rest)
 

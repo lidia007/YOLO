@@ -20,6 +20,8 @@ import numpy as np
 from PIL import ExifTags, Image
 from ultralytics import YOLO
 
+from ocr_text import extract_overlay_text
+
 BASE_DIR = Path(__file__).resolve().parent
 POTHOLE_WEIGHTS = BASE_DIR / "pothole_best.pt"
 CRACK_WEIGHTS = BASE_DIR / "best.pt"
@@ -237,7 +239,9 @@ def extract_exif_data(image_path: Path) -> dict:
 
 
 # --- Основной сценарий ------------------------------------------------------
-def analyze_image(image_path, output_dir="output_results", conf=None, cracks=True):
+def analyze_image(
+    image_path, output_dir="output_results", conf=None, cracks=True, ocr=True
+):
     image_path = Path(image_path)
     out_path = Path(output_dir)
     out_path.mkdir(parents=True, exist_ok=True)
@@ -267,6 +271,33 @@ def analyze_image(image_path, output_dir="output_results", conf=None, cracks=Tru
     save_image(annotated_path, annotated)
 
     meta = extract_exif_data(image_path)
+
+    overlay = (
+        extract_overlay_text(image_path)
+        if ocr
+        else {
+            "found": False,
+            "engine": None,
+            "confidence": None,
+            "datetime": None,
+            "date": None,
+            "time": None,
+            "coordinates": None,
+            "raw_lines": [],
+            "raw_text": "",
+        }
+    )
+
+    ocr_coordinates = overlay.get("coordinates")
+    timestamp = overlay.get("datetime") or meta["timestamp"]
+    coordinates = ocr_coordinates or meta["coordinates"]
+
+    if overlay.get("datetime") or ocr_coordinates:
+        meta_source = "image_text"
+    elif meta["timestamp"] or meta["coordinates"]["lat"] is not None:
+        meta_source = "exif"
+    else:
+        meta_source = None
 
     counts = {}
     items = []
@@ -303,8 +334,10 @@ def analyze_image(image_path, output_dir="output_results", conf=None, cracks=Tru
     report = {
         "source_image": str(image_path),
         "annotated_image": str(annotated_path),
-        "timestamp": meta["timestamp"],
-        "coordinates": meta["coordinates"],
+        "timestamp": timestamp,
+        "coordinates": coordinates,
+        "meta_source": meta_source,
+        "text_on_image": overlay,
         "defects_found": len(items),
         "summary": summary,
         "class_counts": counts,
@@ -326,6 +359,11 @@ def analyze_image(image_path, output_dir="output_results", conf=None, cracks=Tru
     )
 
     print(f"[{image_path.name}] {summary}")
+    if overlay.get("datetime"):
+        print(f"  дата и время с фото: {overlay['datetime']}")
+    if overlay.get("coordinates"):
+        coords = overlay["coordinates"]
+        print(f"  координаты с фото: {coords['lat']}, {coords['lon']}")
     print(f"  фото: {annotated_path}")
     print(f"  отчёт: {json_path}")
     return report
@@ -357,6 +395,10 @@ def main() -> None:
     parser.add_argument(
         "--no-cracks", action="store_true", help="не искать трещины, только ямы"
     )
+    parser.add_argument(
+        "--no-ocr", action="store_true",
+        help="не распознавать надпись на фото (быстрее; дата и координаты только из EXIF)",
+    )
     args = parser.parse_args()
 
     if args.imgsz:
@@ -377,7 +419,11 @@ def main() -> None:
 
     for path in targets:
         analyze_image(
-            path, output_dir=args.out, conf=args.conf, cracks=not args.no_cracks
+            path,
+            output_dir=args.out,
+            conf=args.conf,
+            cracks=not args.no_cracks,
+            ocr=not args.no_ocr,
         )
 
 

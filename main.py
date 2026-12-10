@@ -13,6 +13,7 @@
 import argparse
 import json
 import sys
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import cv2
@@ -20,7 +21,7 @@ import numpy as np
 from PIL import ExifTags, Image
 from ultralytics import YOLO
 
-from ocr_text import extract_overlay_text
+from ocr_text import extract_overlay_text, extract_overlay_text_array
 
 BASE_DIR = Path(__file__).resolve().parent
 POTHOLE_WEIGHTS = BASE_DIR / "pothole_best.pt"
@@ -38,6 +39,17 @@ DEDUP_IOU = 0.30           # если трещина наложилась на �
 
 POTHOLE_CLASSES = {"pothole", "potholes", "0"}
 CRACK_CLASSES = {"longitudinal crack", "transverse crack", "alligator crack"}
+
+# --- Настройки анализа видео ------------------------------------------------
+VIDEO_EXTENSIONS = {".mp4", ".avi", ".mov", ".mkv", ".wmv", ".m4v"}
+TRACK_IOU = 0.15          # рамки с таким пересечением — один и тот же дефект
+TRACK_CENTER = 0.75       # запасной критерий: смещение центров в размерах рамки
+MIN_FRAMES_SEEN = 2       # дефект должен встретиться хотя бы в 2 обработанных кадрах
+SINGLE_FRAME_CONF = 0.30  # ...либо один раз, но очень уверенно
+# Кадры видео сжатые и смазанные, поэтому пороги ниже, чем для фото;
+# от ложных срабатываний защищает подтверждение по нескольким кадрам.
+VIDEO_POTHOLE_CONF = 0.15
+VIDEO_CRACK_CONF = 0.20
 
 PROBLEM_DESCRIPTIONS = {
     "pothole": "Обнаружена выбоина (яма) на дорожном покрытии",
@@ -113,13 +125,17 @@ def iou(a, b) -> float:
     return inter / union if union else 0.0
 
 
-def detect(model, image_path: Path, conf: float, allowed) -> list:
-    """Возвращает отфильтрованные детекции одной модели."""
+def detect(model, source, conf: float, allowed) -> list:
+    """Возвращает отфильтрованные детекции одной модели.
+
+    ``source`` — путь к фото или готовый кадр (numpy-массив BGR).
+    """
     if model is None:
         return []
 
+    target = source if isinstance(source, np.ndarray) else str(source)
     result = model.predict(
-        source=str(image_path), conf=conf, imgsz=IMG_SIZE, verbose=False
+        source=target, conf=conf, imgsz=IMG_SIZE, verbose=False
     )[0]
     height = result.orig_shape[0]
     width = result.orig_shape[1]
@@ -369,27 +385,397 @@ def analyze_image(
     return report
 
 
+# --- Видео -------------------------------------------------------------------
+def _open_video(path: Path):
+    cap = cv2.VideoCapture(str(path))
+    if cap.isOpened():
+        return cap
+    # запасной вариант для путей с не-ASCII символами
+    try:
+        import ctypes
+
+        buf = ctypes.create_unicode_buffer(32768)
+        length = ctypes.windll.kernel32.GetShortPathNameW(str(path), buf, 32768)
+        if length:
+            cap = cv2.VideoCapture(buf.value)
+            if cap.isOpened():
+                return cap
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
+def _center(box):
+    return (box[0] + box[2]) / 2.0, (box[1] + box[3]) / 2.0
+
+
+def _box_area(box):
+    return max(0.0, box[2] - box[0]) * max(0.0, box[3] - box[1])
+
+
+def _parse_stamp(value):
+    if not value:
+        return None
+    for fmt in ("%d.%m.%Y %H:%M:%S", "%d.%m.%Y %H:%M"):
+        try:
+            return datetime.strptime(value, fmt)
+        except ValueError:
+            continue
+    return None
+
+
+def _frame_stamp(base, base_index, index, fps):
+    if base is None or not fps:
+        return None
+    return base + timedelta(seconds=(index - base_index) / fps)
+
+
+def _stamp_text(value):
+    return value.strftime("%d.%m.%Y %H:%M:%S") if value else None
+
+
+def _new_track(detection, index, stamp):
+    return {
+        "class": detection["class"],
+        "count": 0,
+        "first_index": index,
+        "last_index": index,
+        "first_stamp": stamp,
+        "last_stamp": stamp,
+        "last_bbox": detection["bbox"],
+        "best_conf": 0.0,
+        "best_bbox": detection["bbox"],
+        "best_index": index,
+        "best_stamp": stamp,
+        "screenshot": None,
+    }
+
+
+def _update_track(track, detection, index, stamp):
+    track["count"] += 1
+    track["last_index"] = index
+    track["last_stamp"] = stamp
+    track["last_bbox"] = detection["bbox"]
+
+    if detection["confidence"] > track["best_conf"] or (
+        detection["confidence"] == track["best_conf"]
+        and _box_area(detection["bbox"]) > _box_area(track["best_bbox"])
+    ):
+        track["best_conf"] = detection["confidence"]
+        track["best_bbox"] = detection["bbox"]
+        track["best_index"] = index
+        track["best_stamp"] = stamp
+
+
+def _find_track(detection, tracks, used):
+    """Ищет тот же дефект в предыдущих кадрах: сначала по пересечению, потом по центру."""
+    best, best_iou = None, 0.0
+    for track in tracks:
+        if track["class"] != detection["class"] or id(track) in used:
+            continue
+        score = iou(detection["bbox"], track["last_bbox"])
+        if score > best_iou:
+            best, best_iou = track, score
+
+    if best is not None and best_iou >= TRACK_IOU:
+        return best
+
+    # кадры обрабатываются не подряд, поэтому рамка успевает сместиться
+    dcx, dcy = _center(detection["bbox"])
+    best, best_dist = None, 1e9
+    for track in tracks:
+        if track["class"] != detection["class"] or id(track) in used:
+            continue
+        tcx, tcy = _center(track["last_bbox"])
+        size = max(
+            detection["bbox"][2] - detection["bbox"][0],
+            detection["bbox"][3] - detection["bbox"][1],
+            track["last_bbox"][2] - track["last_bbox"][0],
+            track["last_bbox"][3] - track["last_bbox"][1],
+            1.0,
+        )
+        dist = ((dcx - tcx) ** 2 + (dcy - tcy) ** 2) ** 0.5 / size
+        if dist < TRACK_CENTER and dist < best_dist:
+            best, best_dist = track, dist
+    return best
+
+
+def _draw_stamp(frame, stamp):
+    """Подписывает кадр временем, чтобы скриншот был понятен без видео."""
+    if stamp is None:
+        return frame
+    text = stamp.strftime("%d.%m.%Y %H:%M:%S")
+    scale = max(0.5, frame.shape[1] / 1400.0)
+    thickness = max(1, int(round(scale * 2)))
+    (tw, th), baseline = cv2.getTextSize(
+        text, cv2.FONT_HERSHEY_SIMPLEX, scale, thickness
+    )
+    x = 10
+    y = th + 12
+    cv2.rectangle(
+        frame, (x - 4, y - th - baseline - 4), (x + tw + 4, y + baseline),
+        (0, 0, 0), -1,
+    )
+    cv2.putText(
+        frame, text, (x, y), cv2.FONT_HERSHEY_SIMPLEX, scale,
+        (255, 255, 255), thickness, cv2.LINE_AA,
+    )
+    return frame
+
+
+def _sample_overlay(cap, frame_count):
+    """Читает надпись на нескольких опорных кадрах, пока не найдёт время."""
+    positions = sorted({
+        0,
+        frame_count // 4,
+        frame_count // 2,
+        (3 * frame_count) // 4,
+        max(0, frame_count - 2),
+    })
+    for index in positions:
+        cap.set(cv2.CAP_PROP_POS_FRAMES, index)
+        ok, frame = cap.read()
+        if not ok:
+            continue
+        overlay = extract_overlay_text_array(frame)
+        if overlay.get("datetime") or overlay.get("coordinates"):
+            return overlay, index
+    return None, None
+
+
+def analyze_video(
+    video_path,
+    output_dir="output_results",
+    conf=None,
+    cracks=True,
+    ocr=True,
+    stride=None,
+    save_frames=True,
+    min_frames=MIN_FRAMES_SEEN,
+):
+    video_path = Path(video_path)
+    out_path = Path(output_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+
+    cap = _open_video(video_path)
+    if cap is None:
+        print(f"Не удалось открыть видео: {video_path}")
+        return None
+
+    fps = cap.get(cv2.CAP_PROP_FPS) or 0.0
+    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    duration = total / fps if fps else 0.0
+
+    if not stride:
+        # по умолчанию ~3 обработанных кадра в секунду
+        stride = max(1, int(round(fps / 3))) if fps else 5
+
+    pothole_conf = conf if conf is not None else VIDEO_POTHOLE_CONF
+    crack_conf = conf if conf is not None else VIDEO_CRACK_CONF
+
+    overlay, base_index = (None, None)
+    if ocr:
+        overlay, base_index = _sample_overlay(cap, total)
+        cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+    overlay = overlay or {
+        "found": False,
+        "engine": None,
+        "confidence": None,
+        "datetime": None,
+        "date": None,
+        "time": None,
+        "coordinates": None,
+        "raw_lines": [],
+        "raw_text": "",
+    }
+    base_stamp = _parse_stamp(overlay.get("datetime"))
+    base_index = base_index or 0
+
+    tracks = []
+    processed = 0
+    index = 0
+    while True:
+        ok, frame = cap.read()
+        if not ok:
+            break
+        if index % stride != 0:
+            index += 1
+            continue
+
+        potholes = detect(pothole_model, frame, pothole_conf, POTHOLE_CLASSES)
+        cracks_found = (
+            detect(crack_model, frame, crack_conf, CRACK_CLASSES)
+            if cracks and crack_model is not None
+            else []
+        )
+        detections = merge_detections(potholes, cracks_found)
+        stamp = _frame_stamp(base_stamp, base_index, index, fps)
+
+        used = set()
+        for detection in detections:
+            track = _find_track(detection, tracks, used)
+            if track is None:
+                track = _new_track(detection, index, stamp)
+                tracks.append(track)
+            _update_track(track, detection, index, stamp)
+            used.add(id(track))
+
+        processed += 1
+        index += 1
+
+    cap.release()
+
+    tracks = [
+        track
+        for track in tracks
+        if track["count"] >= min_frames
+        or track["best_conf"] >= SINGLE_FRAME_CONF
+    ]
+    tracks.sort(key=lambda track: (-track["best_conf"], track["first_index"]))
+
+    frames_dir = out_path / f"{video_path.stem}_frames"
+    if save_frames and tracks:
+        frames_dir.mkdir(parents=True, exist_ok=True)
+        writer_cap = _open_video(video_path)
+        if writer_cap is not None:
+            for number, track in enumerate(tracks, 1):
+                writer_cap.set(cv2.CAP_PROP_POS_FRAMES, track["best_index"])
+                ok, frame = writer_cap.read()
+                if not ok:
+                    continue
+                annotated = draw_detections(
+                    frame,
+                    [
+                        {
+                            "class": track["class"],
+                            "confidence": track["best_conf"],
+                            "bbox": track["best_bbox"],
+                        }
+                    ],
+                )
+                annotated = _draw_stamp(annotated, track["best_stamp"])
+                slug = track["class"].replace(" ", "-")
+                when = (
+                    track["best_stamp"].strftime("%H-%M-%S")
+                    if track["best_stamp"]
+                    else f"frame-{track['best_index']}"
+                )
+                name = f"defect_{number:03d}_{slug}_{when}.jpg"
+                save_image(frames_dir / name, annotated)
+                track["screenshot"] = str(frames_dir / name)
+            writer_cap.release()
+
+    counts = {}
+    items = []
+    for number, track in enumerate(tracks, 1):
+        counts[track["class"]] = counts.get(track["class"], 0) + 1
+        items.append(
+            {
+                "id": number,
+                "class": track["class"],
+                "problem_description": PROBLEM_DESCRIPTIONS.get(
+                    track["class"], f"Обнаружен дорожный дефект ({track['class']})"
+                ),
+                "confidence": round(track["best_conf"], 2),
+                "frames_seen": track["count"],
+                "first_time": _stamp_text(track["first_stamp"]),
+                "last_time": _stamp_text(track["last_stamp"]),
+                "best_frame": track["best_index"],
+                "best_time": _stamp_text(track["best_stamp"]),
+                "bbox_pixels": [round(v, 1) for v in track["best_bbox"]],
+                "screenshot": track["screenshot"],
+            }
+        )
+
+    pothole_count = counts.get("pothole", 0)
+    crack_count = sum(v for k, v in counts.items() if k in CRACK_CLASSES)
+    if items:
+        parts = []
+        if pothole_count:
+            parts.append(f"ям: {pothole_count}")
+        if crack_count:
+            parts.append(f"трещин: {crack_count}")
+        summary = (
+            f"На видео обнаружено уникальных дефектов: {len(items)} "
+            f"({', '.join(parts)})."
+        )
+    else:
+        summary = "На видео дефектов дорожного покрытия не обнаружено."
+
+    report = {
+        "source_video": str(video_path),
+        "fps": round(fps, 2),
+        "duration_sec": round(duration, 1),
+        "width": width,
+        "height": height,
+        "frame_step": stride,
+        "frames_total": total,
+        "frames_processed": processed,
+        "timestamp": overlay.get("datetime"),
+        "coordinates": overlay.get("coordinates"),
+        "meta_source": (
+            "image_text"
+            if overlay.get("datetime") or overlay.get("coordinates")
+            else None
+        ),
+        "text_on_image": overlay,
+        "defects_found": len(items),
+        "summary": summary,
+        "class_counts": counts,
+        "output_frames_dir": str(frames_dir) if save_frames and tracks else None,
+        "thresholds": {
+            "pothole": pothole_conf,
+            "crack": crack_conf if cracks else "disabled",
+            "img_size": IMG_SIZE,
+            "min_frames_seen": min_frames,
+            "single_frame_conf": SINGLE_FRAME_CONF,
+        },
+        "models": {
+            "potholes": POTHOLE_WEIGHTS.name if pothole_model is not None else None,
+            "cracks": CRACK_WEIGHTS.name if cracks and crack_model is not None else None,
+        },
+        "unique_defects": items,
+    }
+
+    json_path = out_path / f"{video_path.stem}_report.json"
+    json_path.write_text(
+        json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+
+    print(f"[{video_path.name}] {summary}")
+    print(f"  кадров обработано: {processed} из {total} (шаг {stride})")
+    if overlay.get("datetime"):
+        print(f"  время с видео: {overlay['datetime']}")
+    if items and frames_dir.exists():
+        print(f"  скриншоты: {frames_dir}")
+    print(f"  отчёт: {json_path}")
+    return report
+
+
 def collect_images(target: Path) -> list:
+    """Файлы в папке: и фото, и видео."""
     if target.is_dir():
         return sorted(
             p for p in target.iterdir()
-            if p.suffix.lower() in (".jpg", ".jpeg", ".png", ".bmp")
+            if p.suffix.lower() in {".jpg", ".jpeg", ".png", ".bmp"} | VIDEO_EXTENSIONS
         )
     return [target]
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Поиск ям и трещин на фотографиях дорожного покрытия"
+        description="Поиск ям и трещин на фотографиях и видео с дорожным покрытием"
     )
     parser.add_argument(
         "images", nargs="*", default=["images.png"],
-        help="файл, папка или несколько файлов (по умолчанию images.png)",
+        help="файл, папка или несколько файлов: фото или видео (по умолчанию images.png)",
     )
     parser.add_argument("--out", default="output_results", help="папка для результатов")
     parser.add_argument(
         "--conf", type=float, default=None,
-        help="порог уверенности для всех классов (по умолчанию 0.25 для ям, 0.30 для трещин)",
+        help="порог уверенности (фото: 0.25 ямы и 0.30 трещины; видео: 0.15 и 0.20)",
     )
     parser.add_argument("--imgsz", type=int, default=None, help="размер входа модели")
     parser.add_argument(
@@ -397,7 +783,18 @@ def main() -> None:
     )
     parser.add_argument(
         "--no-ocr", action="store_true",
-        help="не распознавать надпись на фото (быстрее; дата и координаты только из EXIF)",
+        help="не распознавать надпись (быстрее; дата и координаты только из EXIF)",
+    )
+    parser.add_argument(
+        "--stride", type=int, default=None,
+        help="для видео: каждый N-й кадр (по умолчанию ~3 кадра в секунду)",
+    )
+    parser.add_argument(
+        "--min-frames", type=int, default=MIN_FRAMES_SEEN,
+        help="для видео: сколько обработанных кадров должен встретиться дефект (по умолчанию 2)",
+    )
+    parser.add_argument(
+        "--no-frames", action="store_true", help="для видео: не сохранять скриншоты кадров"
     )
     args = parser.parse_args()
 
@@ -405,25 +802,44 @@ def main() -> None:
         global IMG_SIZE
         IMG_SIZE = args.imgsz
 
-    targets = []
+    images, videos = [], []
     for item in args.images:
         path = Path(item)
         if not path.exists():
             print(f"Не найдено: {item}")
             continue
-        targets.extend(collect_images(path))
+        for found in collect_images(path):
+            if found.suffix.lower() in VIDEO_EXTENSIONS:
+                videos.append(found)
+            else:
+                images.append(found)
 
-    if not targets:
+    if not images and not videos:
         print("Нечего обрабатывать.")
         return
 
-    for path in targets:
+    for path in images:
         analyze_image(
             path,
             output_dir=args.out,
             conf=args.conf,
             cracks=not args.no_cracks,
             ocr=not args.no_ocr,
+        )
+
+    for path in videos:
+        if args.stride is not None and args.stride < 1:
+            print("Шаг кадров должен быть >= 1")
+            return
+        analyze_video(
+            path,
+            output_dir=args.out,
+            conf=args.conf,
+            cracks=not args.no_cracks,
+            ocr=not args.no_ocr,
+            stride=args.stride,
+            save_frames=not args.no_frames,
+            min_frames=max(1, args.min_frames),
         )
 
 

@@ -344,6 +344,15 @@ def _parse_lines(lines: list) -> dict:
 
 def extract_overlay_text(image_path) -> dict:
     """Пытается прочитать впечатанные в кадр дату, время и координаты."""
+    return _analyze_image(_read_image(Path(image_path)))
+
+
+def extract_overlay_text_array(image) -> dict:
+    """То же, но для готового кадра (numpy-массив BGR)."""
+    return _analyze_image(image)
+
+
+def _analyze_image(image) -> dict:
     empty = {
         "found": False,
         "engine": None,
@@ -356,8 +365,6 @@ def extract_overlay_text(image_path) -> dict:
         "raw_text": "",
     }
 
-    path = Path(image_path)
-    image = _read_image(path)
     if image is None:
         return empty
 

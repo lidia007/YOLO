@@ -10,14 +10,18 @@ output_results/
 runs/
 .ocr_tmp/
 
-# Примеры фотографий (в репозиторий не кладём)
+# Примеры фотографий и видео (в репозиторий не кладём)
 images.png
 images.jpg
 road.jpg
 фото/
+video/
 *.jpg
 *.jpeg
 *.png
+*.mp4
+*.avi
+*.mov
 
 # JSON-отчёты
 *.json

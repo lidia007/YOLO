@@ -50,11 +50,14 @@ python main.py "фото" --no-ocr             # быстрее: без расп
 
 ## Видео
 
+Видео кладите в папку `video\` рядом с `main.py` — она исключена из репозитория
+(`.gitignore`), поэтому в GitHub ролики не попадут.
+
 ```bash
-python main.py video.mp4                   # разбор видео
-python main.py video.mp4 --stride 5        # каждый 5-й кадр (по умолчанию ~3 кадра/с)
-python main.py video.mp4 --min-frames 3    # дефект должен продержаться 3 кадра
-python main.py video.mp4 --no-frames       # не сохранять скриншоты
+python main.py video\rutube-video.mp4      # разбор видео из папки проекта
+python main.py video\rutube-video.mp4 --stride 5   # каждый 5-й кадр
+python main.py video\rutube-video.mp4 --min-frames 3  # дефект должен продержаться 3 кадра
+python main.py video\rutube-video.mp4 --no-frames  # не сохранять скриншоты
 ```
 
 Пайплайн видео:

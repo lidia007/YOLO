@@ -65,13 +65,14 @@ COORD_PAIR_RE = re.compile(
 # Координаты в градусах-минутах-секундах: N 62°03'47.6" E 151°51'30.1"
 DMS_SYMBOL_PAIR_RE = re.compile(
     r"([NS])\s*(\d{1,3})\s*[°ºo]\s*(\d{1,2})\s*['’′]\s*(\d{1,2}(?:[.,]\d+)?)\s*[\"”″]?"
-    r"[^0-9]{0,12}([EW])\s*(\d{1,3})\s*[°ºo]\s*(\d{1,2})\s*['’′]\s*(\d{1,2}(?:[.,]\d+)?)",
+    r"[^0-9A-Za-z]{0,12}([EW])\s*(\d{1,3})\s*[°ºo]\s*(\d{1,2})\s*['’′]\s*(\d{1,2}(?:[.,]\d+)?)",
     re.IGNORECASE,
 )
-# То же без символов: "N 620347.6 E 1515130.1"
+# То же без символов: "N 620347.6 E 1515130.1", "N61*4923.1E1521337.2"
 DMS_GLUED_PAIR_RE = re.compile(
-    r"([NS])\s*(\d{1,3})\s*(\d{2})\s*(\d{2}(?:[.,]\d+)?)[^0-9]{0,12}"
-    r"([EW])\s*(\d{1,3})\s*(\d{2})\s*(\d{2}(?:[.,]\d+)?)",
+    r"([NS])\s*(\d{1,3})[^0-9A-Za-z]{0,2}(\d{2})[^0-9A-Za-z]{0,2}(\d{2}(?:[.,]\d+)?)"
+    r"[^0-9A-Za-z]{0,12}([EW])\s*(\d{1,3})[^0-9A-Za-z]{0,2}(\d{2})[^0-9A-Za-z]{0,2}"
+    r"(\d{2}(?:[.,]\d+)?)",
     re.IGNORECASE,
 )
 # Число перед буквой стороны света без десятичной точки: "37617778E"
@@ -93,6 +94,35 @@ def _get_reader():
     except Exception:  # noqa: BLE001
         return None
     return _READER
+
+
+_RAPID = None
+
+
+def _get_rapid():
+    """Ленивая инициализация RapidOCR (PP-OCR): быстрее и точнее на мелком тексте."""
+    global _RAPID
+    try:
+        if _RAPID is None:
+            from rapidocr_onnxruntime import RapidOCR
+
+            _RAPID = RapidOCR()
+    except Exception:  # noqa: BLE001
+        return None
+    return _RAPID
+
+
+def _rapid_recognize(engine, image: np.ndarray) -> list:
+    try:
+        result, _elapsed = engine(image)
+    except Exception:  # noqa: BLE001
+        return []
+    lines = []
+    for _box, text, score in result or []:
+        text = str(text).strip()
+        if text and float(score) >= 0.50:
+            lines.append((text, round(float(score), 2)))
+    return lines
 
 
 def _read_image(path: Path):
@@ -169,6 +199,27 @@ def _hemi_repl(match):
 
 def _normalize(text: str) -> str:
     text = text.translate(CYRILLIC_TO_LATIN)
+    # OCR иногда склеивает дату и время без пробела:
+    # "10:14:2510.12.2026", "2022/09/1519:09:30", "10/08/201109:09:19"
+    text = re.sub(
+        r"(\d{1,2}:\d{2}(?::\d{2})?)(?=\d{1,2}[./\-]\d{1,2}[./\-]\d{2,4})",
+        r"\1 ",
+        text,
+    )
+    text = re.sub(
+        r"((?:19|20)\d{2}[/.\-]\d{1,2}[/.\-]\d{1,2})(?=\d{1,2}:\d{2})",
+        r"\1 ",
+        text,
+    )
+    text = re.sub(
+        r"(\d{1,2}[/.\-]\d{1,2}[/.\-]\d{2,4})(?=\d{1,2}:\d{2})",
+        r"\1 ",
+        text,
+    )
+    # ...и скорость сразу после времени: "19:09:3080kmh"
+    text = re.sub(
+        r"(\d{1,2}:\d{2}(?::\d{2})?)(?=\d{2,3}\s*km)", r"\1 ", text, flags=re.IGNORECASE
+    )
     # пробелы вокруг разделителей: "37 . 61 77" -> "37.6177"
     for _ in range(2):
         text = re.sub(r"(?<=\d)\s+([.,:])", r"\1", text)
@@ -431,21 +482,35 @@ def _analyze_image(image) -> dict:
     if image is None:
         return empty
 
-    reader = _get_reader()
-    if reader is None:
-        return empty
-
     lines = []
     parsed = None
-    for band in _bands(image):
-        for view in _views(band):
-            lines.extend(_recognize(reader, view))
+    engines = []
+
+    rapid = _get_rapid()
+    if rapid is not None:
+        engines.append("rapidocr")
+        lines.extend(_rapid_recognize(rapid, image))
+        parsed = _parse_lines(lines)
+        # мелкий текст лучше читается на увеличенной полосе
+        if not parsed["datetime"]:
+            for band in _bands(image):
+                lines.extend(_rapid_recognize(rapid, band))
             parsed = _parse_lines(lines)
-            # нашли и время с датой, и координаты — дальше не тратим время
-            if parsed["datetime"] and parsed["coordinates"]:
-                break
-        if parsed and parsed["datetime"] and parsed["coordinates"]:
-            break
+
+    # easyocr — запасной движок, если RapidOCR не смог разобрать время
+    if (not parsed or not parsed["datetime"]) and (lines or rapid is None):
+        reader = _get_reader()
+        if reader is not None:
+            engines.append("easyocr")
+            for band in _bands(image):
+                for view in _views(band):
+                    lines.extend(_recognize(reader, view))
+                    parsed = _parse_lines(lines)
+                    # нашли дату и время — координаты пробуем дальше не тратить
+                    if parsed["datetime"] and parsed["coordinates"]:
+                        break
+                if parsed and parsed["datetime"] and parsed["coordinates"]:
+                    break
 
     if parsed is None:
         parsed = _parse_lines(lines)
@@ -455,7 +520,7 @@ def _analyze_image(image) -> dict:
         **empty,
         **parsed,
         "found": bool(parsed["datetime"] or parsed["coordinates"]),
-        "engine": "easyocr",
+        "engine": "+".join(engines) if engines else None,
         "raw_lines": texts,
         "raw_text": " | ".join(texts)[:800],
     }

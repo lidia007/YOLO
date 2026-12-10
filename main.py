@@ -67,6 +67,14 @@ EDGE_MARGIN = 4            # прилипшие к краю кадра мелк�
 EDGE_ARTIFACT_WIDTH = 0.05 # ...если их ширина меньше 5% кадра
 DEDUP_IOU = 0.30           # если трещина наложилась на яму — это дубль
 
+# --- Tiling для видео: мелкие ямы лучше видны на фрагментах ------------------
+TILE_ROWS = 2
+TILE_COLS = 3
+TILE_OVERLAP = 0.15
+TILE_UPSCALE = 2
+TILE_IMGSZ = 960
+ROAD_TOP = 0.35            # выше этой доли кадра — небо и лес, ям там нет
+
 POTHOLE_CLASSES = {"pothole", "potholes", "0"}
 CRACK_CLASSES = {"longitudinal crack", "transverse crack", "alligator crack"}
 
@@ -94,10 +102,12 @@ MIN_FRAMES_SEEN = 2       # дефект должен встретиться х�
 SINGLE_FRAME_CONF = 0.30  # ...либо один раз, но очень уверенно
 # Кадры видео сжатые и смазанные, поэтому пороги ниже, чем для фото;
 # от ложных срабатываний защищает подтверждение по нескольким кадрам.
-VIDEO_POTHOLE_CONF = 0.15
+VIDEO_POTHOLE_CONF = 0.12
 VIDEO_CRACK_CONF = 0.20
 # Слишком крупная «яма» на видео — обычно это склон, кусты или тень
 MAX_POTHOLE_AREA = 0.05
+# На видео ямы ищем только ниже линии горизонта — выше небо и лес
+VIDEO_MIN_CENTER_Y = 0.55
 
 PROBLEM_DESCRIPTIONS = {
     "pothole": "Обнаружена выбоина (яма) на дорожном покрытии",
@@ -173,31 +183,43 @@ def iou(a, b) -> float:
     return inter / union if union else 0.0
 
 
-def detect(model, source, conf: float, allowed, max_area=None) -> list:
-    """Возвращает отфильтрованные детекции одной модели.
-
-    ``source`` — путь к фото или готовый кадр (numpy-массив BGR).
-    ``max_area`` — максимальная доля кадра, которую может занимать рамка.
-    """
+def _raw_boxes(model, source, conf, imgsz=None):
+    """Сырые рамки модели без наших фильтров."""
     if model is None:
-        return []
+        return [], 0, 0
 
     target = source if isinstance(source, np.ndarray) else str(source)
     result = model.predict(
-        source=target, conf=conf, imgsz=IMG_SIZE, verbose=False
+        source=target, conf=conf, imgsz=imgsz or IMG_SIZE, verbose=False
     )[0]
     height = result.orig_shape[0]
     width = result.orig_shape[1]
-    detections = []
 
+    items = []
     for box in result.boxes:
-        class_name = normalize_class(model.names[int(box.cls[0])])
+        x1, y1, x2, y2 = (float(v) for v in box.xyxy[0])
+        items.append(
+            {
+                "class": normalize_class(model.names[int(box.cls[0])]),
+                "confidence": round(float(box.conf[0]), 2),
+                "bbox": [x1, y1, x2, y2],
+            }
+        )
+    return items, width, height
+
+
+def _filter_items(items, width, height, allowed=None, max_area=None, min_center_y=None):
+    if min_center_y is None:
+        min_center_y = MIN_CENTER_Y
+    detections = []
+    for det in items:
+        class_name = det["class"]
         if allowed is not None and class_name not in allowed:
             continue
 
-        x1, y1, x2, y2 = (float(v) for v in box.xyxy[0])
+        x1, y1, x2, y2 = det["bbox"]
         center_y = (y1 + y2) / 2
-        if center_y < MIN_CENTER_Y * height:  # небо, кроны деревьев, капот сверху
+        if center_y < min_center_y * height:  # небо, кроны деревьев, капот сверху
             continue
         if (x2 - x1) < MIN_BOX_SIZE or (y2 - y1) < MIN_BOX_SIZE:
             continue
@@ -208,20 +230,114 @@ def detect(model, source, conf: float, allowed, max_area=None) -> list:
             continue
 
         # Мелкий бокс, прилипший к боковому краю кадра, — обычно артефакт обочины.
-        at_side = (
-            x1 <= EDGE_MARGIN or x2 >= width - EDGE_MARGIN
-        )
+        at_side = x1 <= EDGE_MARGIN or x2 >= width - EDGE_MARGIN
         if at_side and (x2 - x1) < EDGE_ARTIFACT_WIDTH * width:
             continue
 
-        detections.append(
-            {
-                "class": class_name,
-                "confidence": round(float(box.conf[0]), 2),
-                "bbox": [x1, y1, x2, y2],
-            }
-        )
+        detections.append(det)
     return detections
+
+
+def detect(
+    model, source, conf: float, allowed, max_area=None, imgsz=None, min_center_y=None
+) -> list:
+    """Возвращает отфильтрованные детекции одной модели.
+
+    ``source`` — путь к фото или готовый кадр (numpy-массив BGR).
+    ``max_area`` — максимальная доля кадра, которую может занимать рамка.
+    """
+    items, width, height = _raw_boxes(model, source, conf, imgsz=imgsz)
+    return _filter_items(items, width, height, allowed, max_area, min_center_y)
+
+
+def _dedup_items(items, threshold=DEDUP_IOU):
+    """Убирает наложения, оставляя более уверенную рамку."""
+    ordered = sorted(items, key=lambda det: det["confidence"], reverse=True)
+    kept = []
+    for det in ordered:
+        if any(
+            det["class"] == other["class"]
+            and iou(det["bbox"], other["bbox"]) > threshold
+            for other in kept
+        ):
+            continue
+        kept.append(det)
+    return kept
+
+
+def detect_tiled(
+    model, frame, conf: float, allowed, max_area=None, min_center_y=None
+) -> list:
+    """Ищет мелкие дефекты по фрагментам кадра (tiling).
+
+    Кадр режется на сетку с перекрытием, каждый фрагмент увеличивается и
+    подаётся модели отдельно. Так мелкие ямы занимают больше пикселей и
+    находятся лучше, чем на целом кадре.
+    """
+    if model is None:
+        return []
+
+    height, width = frame.shape[:2]
+    top = int(height * ROAD_TOP)
+    region = frame[top:]
+    region_h, region_w = region.shape[:2]
+
+    items = []
+    step_x = region_w / TILE_COLS
+    step_y = region_h / TILE_ROWS
+    for row in range(TILE_ROWS):
+        for col in range(TILE_COLS):
+            x1 = int(col * step_x - TILE_OVERLAP * step_x)
+            x2 = int((col + 1) * step_x + TILE_OVERLAP * step_x)
+            y1 = int(row * step_y - TILE_OVERLAP * step_y)
+            y2 = int((row + 1) * step_y + TILE_OVERLAP * step_y)
+            x1, x2 = max(0, x1), min(region_w, x2)
+            y1, y2 = max(0, y1), min(region_h, y2)
+
+            tile = region[y1:y2, x1:x2]
+            if tile.size == 0:
+                continue
+            big = cv2.resize(
+                tile,
+                None,
+                fx=TILE_UPSCALE,
+                fy=TILE_UPSCALE,
+                interpolation=cv2.INTER_CUBIC,
+            )
+            raw, _w, _h = _raw_boxes(model, big, conf, imgsz=TILE_IMGSZ)
+            for det in raw:
+                bx1, by1, bx2, by2 = det["bbox"]
+                det["bbox"] = [
+                    bx1 / TILE_UPSCALE + x1,
+                    by1 / TILE_UPSCALE + y1 + top,
+                    bx2 / TILE_UPSCALE + x1,
+                    by2 / TILE_UPSCALE + y1 + top,
+                ]
+                items.append(det)
+
+    # отдельный крупный фрагмент по центру снизу: большие ямы рядом с машиной
+    # иногда разрезаются сеткой на части и теряются
+    ex1, ex2 = int(region_w * 0.20), int(region_w * 0.80)
+    ey1 = int(region_h * 0.30)
+    extra = region[ey1:, ex1:ex2]
+    if extra.size:
+        big = cv2.resize(
+            extra, None, fx=TILE_UPSCALE, fy=TILE_UPSCALE,
+            interpolation=cv2.INTER_CUBIC,
+        )
+        raw, _w, _h = _raw_boxes(model, big, conf, imgsz=TILE_IMGSZ)
+        for det in raw:
+            bx1, by1, bx2, by2 = det["bbox"]
+            det["bbox"] = [
+                bx1 / TILE_UPSCALE + ex1,
+                by1 / TILE_UPSCALE + ey1 + top,
+                bx2 / TILE_UPSCALE + ex1,
+                by2 / TILE_UPSCALE + ey1 + top,
+            ]
+            items.append(det)
+
+    items = _dedup_items(items)
+    return _filter_items(items, width, height, allowed, max_area, min_center_y)
 
 
 def merge_detections(potholes: list, cracks: list) -> list:
@@ -358,6 +474,8 @@ def analyze_image(
         }
     )
 
+    if overlay.get("confidence") != "high":
+        overlay["coordinates"] = None
     ocr_coordinates = overlay.get("coordinates")
     timestamp = overlay.get("datetime") or meta["timestamp"]
     coordinates = ocr_coordinates or meta["coordinates"]
@@ -597,6 +715,30 @@ def _sample_overlay(cap, frame_count):
     return None, None
 
 
+def _confirmed_count(tracks, min_frames):
+    return sum(
+        1
+        for track in tracks
+        if track["count"] >= min_frames or track["best_conf"] >= SINGLE_FRAME_CONF
+    )
+
+
+def _write_progress(path, processed, total, defects):
+    if not path:
+        return
+    try:
+        Path(path).write_text(
+            json.dumps({
+                "processed": processed,
+                "total": total,
+                "defects": defects,
+            }),
+            encoding="utf-8",
+        )
+    except OSError:
+        pass
+
+
 def analyze_video(
     video_path,
     output_dir="output_results",
@@ -606,6 +748,7 @@ def analyze_video(
     stride=None,
     save_frames=True,
     min_frames=MIN_FRAMES_SEEN,
+    progress_file=None,
 ):
     video_path = Path(video_path)
     out_path = Path(output_dir)
@@ -635,6 +778,7 @@ def analyze_video(
         f"шаг {stride}, кадров к обработке: {expected}",
         flush=True,
     )
+    _write_progress(progress_file, 0, expected, 0)
 
     overlay, base_index = (None, None)
     if ocr:
@@ -652,6 +796,8 @@ def analyze_video(
         "raw_lines": [],
         "raw_text": "",
     }
+    if overlay.get("confidence") != "high":
+        overlay["coordinates"] = None
     base_stamp = _parse_stamp(overlay.get("datetime"))
     base_index = base_index or 0
 
@@ -667,15 +813,22 @@ def analyze_video(
             index += 1
             continue
 
-        potholes = detect(
+        potholes = detect_tiled(
             pothole_model,
             frame,
             pothole_conf,
             POTHOLE_CLASSES,
             max_area=MAX_POTHOLE_AREA,
+            min_center_y=VIDEO_MIN_CENTER_Y,
         )
         cracks_found = (
-            detect(crack_model, frame, crack_conf, CRACK_CLASSES)
+            detect(
+                crack_model,
+                frame,
+                crack_conf,
+                CRACK_CLASSES,
+                min_center_y=VIDEO_MIN_CENTER_Y,
+            )
             if cracks and crack_model is not None
             else []
         )
@@ -693,13 +846,18 @@ def analyze_video(
 
         processed += 1
         if processed % 10 == 0:
+            confirmed = _confirmed_count(tracks, min_frames)
             print(
-                f"  {processed}/{expected} кадров | дефектов: {len(tracks)} | "
+                f"  {processed}/{expected} кадров | дефектов: {confirmed} | "
                 f"{time.monotonic() - started:.0f} c",
                 flush=True,
             )
+            _write_progress(progress_file, processed, expected, confirmed)
         index += 1
 
+    _write_progress(
+        progress_file, processed, expected, _confirmed_count(tracks, min_frames)
+    )
     cap.release()
 
     tracks = [
@@ -720,17 +878,45 @@ def analyze_video(
                 ok, frame = writer_cap.read()
                 if not ok:
                     continue
-                annotated = draw_detections(
+                shot_potholes = detect_tiled(
+                    pothole_model,
                     frame,
-                    [
+                    pothole_conf,
+                    POTHOLE_CLASSES,
+                    max_area=MAX_POTHOLE_AREA,
+                    min_center_y=VIDEO_MIN_CENTER_Y,
+                )
+                shot_cracks = (
+                    detect(
+                        crack_model,
+                        frame,
+                        crack_conf,
+                        CRACK_CLASSES,
+                        min_center_y=VIDEO_MIN_CENTER_Y,
+                    )
+                    if cracks and crack_model is not None
+                    else []
+                )
+                frame_detections = merge_detections(shot_potholes, shot_cracks)
+                if not frame_detections:
+                    frame_detections = [
                         {
                             "class": track["class"],
                             "confidence": track["best_conf"],
                             "bbox": track["best_bbox"],
                         }
-                    ],
-                )
-                annotated = _draw_stamp(annotated, track["best_stamp"])
+                    ]
+                if ocr:
+                    frame_overlay = extract_overlay_text_array(frame)
+                    exact_stamp = _parse_stamp(frame_overlay.get("datetime"))
+                    if exact_stamp is not None:
+                        track["best_stamp"] = exact_stamp
+                    track["best_coordinates"] = (
+                        frame_overlay.get("coordinates")
+                        if frame_overlay.get("confidence") == "high"
+                        else None
+                    )
+                annotated = draw_detections(frame, frame_detections)
                 slug = track["class"].replace(" ", "-")
                 when = (
                     track["best_stamp"].strftime("%H-%M-%S")
@@ -755,13 +941,18 @@ def analyze_video(
                 ),
                 "confidence": round(track["best_conf"], 2),
                 "frames_seen": track["count"],
-                "first_time": _stamp_text(track["first_stamp"]),
-                "last_time": _stamp_text(track["last_stamp"]),
+                "video_first_sec": (
+                    round(track["first_index"] / fps, 1) if fps else None
+                ),
+                "video_last_sec": (
+                    round(track["last_index"] / fps, 1) if fps else None
+                ),
                 "best_frame": track["best_index"],
                 "best_time": _stamp_text(track["best_stamp"]),
                 "video_time_sec": (
                     round(track["best_index"] / fps, 1) if fps else None
                 ),
+                "coordinates": track.get("best_coordinates"),
                 "bbox_pixels": [round(v, 1) for v in track["best_bbox"]],
                 "screenshot": track["screenshot"],
             }
@@ -874,6 +1065,10 @@ def main() -> None:
     parser.add_argument(
         "--no-frames", action="store_true", help="для видео: не сохранять скриншоты кадров"
     )
+    parser.add_argument(
+        "--progress-file", default=None,
+        help="для видео: файл, в который писать прогресс обработки (JSON)",
+    )
     args = parser.parse_args()
 
     if not args.images:
@@ -927,6 +1122,7 @@ def main() -> None:
             stride=args.stride,
             save_frames=not args.no_frames,
             min_frames=max(1, args.min_frames),
+            progress_file=args.progress_file,
         )
 
 

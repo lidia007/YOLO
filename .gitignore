@@ -5,23 +5,30 @@ venv*/
 __pycache__/
 *.py[cod]
 
-# Результаты работы
-output_results/
-runs/
-.ocr_tmp/
+# Результаты работы пайплайна
+/output_results/
+/runs/
+/.ocr_tmp/
 
-# Примеры фотографий и видео (в репозиторий не кладём)
-images.png
-images.jpg
-road.jpg
-фото/
-video/
-*.jpg
-*.jpeg
-*.png
-*.mp4
-*.avi
-*.mov
+# База данных и временные файлы приложения
+/instance/
 
-# JSON-отчёты
-*.json
+# Веб-приложение (в репозиторий нейросети не входит)
+/app/
+/run.py
+/config.py
+
+# Примеры фото и видео в корне проекта
+/images.png
+/images.jpg
+/road.jpg
+/фото/
+/video/
+
+# Загруженные пользователем файлы (демо-картинки приложения остаются)
+/app/static/uploads/*
+!/app/static/uploads/.gitkeep
+
+# Служебный мусор
+.DS_Store
+Thumbs.db
